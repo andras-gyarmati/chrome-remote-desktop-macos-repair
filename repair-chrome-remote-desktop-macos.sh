@@ -2,11 +2,11 @@
 set -u
 
 # Chrome Remote Desktop macOS repair helper.
-# Safe to run repeatedly. It repairs the issues seen on macOS 26.x where:
+# Safe to run repeatedly. It repairs the issues seen on macOS 13+ where:
 # - the CRD helper app is installed but Chrome keeps asking to download it,
 # - icudtl.dat is missing from nested helper bundles,
 # - the native messaging host works but the host daemon stays STOPPED,
-# - the host exits cleanly after a permission prompt and launchd leaves it down.
+# - macOS Background Task Management prevents Google's LaunchAgent from running.
 
 HELPERTOOLS="/Library/PrivilegedHelperTools"
 HOST_APP="$HELPERTOOLS/ChromeRemoteDesktopHost.app"
@@ -20,8 +20,6 @@ LAUNCH_AGENT="/Library/LaunchAgents/org.chromium.chromoting.plist"
 BROKER_DAEMON="/Library/LaunchDaemons/org.chromium.chromoting.broker.plist"
 WRAPPER="$HELPERTOOLS/org.chromium.chromoting.launch-wrapper.sh"
 ORIGINAL_PLIST_BACKUP="$LAUNCH_AGENT.google-original-codex"
-CONFIG_JSON="$HELPERTOOLS/org.chromium.chromoting.json"
-ENABLED_FILE="$HELPERTOOLS/org.chromium.chromoting.me2me_enabled"
 CHROME_MANIFEST_DIR="/Library/Google/Chrome/NativeMessagingHosts"
 CRD_MANIFEST="$CHROME_MANIFEST_DIR/com.google.chrome.remote_desktop.json"
 REMOTE_ASSIST_MANIFEST="$CHROME_MANIFEST_DIR/com.google.chrome.remote_assistance.json"
@@ -29,18 +27,23 @@ WEBAUTHN_MANIFEST="$CHROME_MANIFEST_DIR/com.google.chrome.remote_webauthn.json"
 LOG="/tmp/org.chromium.chromoting.wrapper.log"
 
 YES=0
+WRAPPER_FALLBACK=0
 for arg in "$@"; do
   case "$arg" in
     -y|--yes) YES=1 ;;
+    --wrapper-fallback) WRAPPER_FALLBACK=1 ;;
     -h|--help)
       cat <<EOF
-Usage: ./repair-chrome-remote-desktop-macos.sh [--yes]
+Usage: ./repair-chrome-remote-desktop-macos.sh [--yes] [--wrapper-fallback]
 
 Repairs a Chrome Remote Desktop host install on macOS and guides you through
-required Privacy permissions. Run without --yes for prompts.
+required Privacy permissions and background activity settings. By default it
+restores and uses Google's official LaunchAgent. Use --wrapper-fallback only if
+the official LaunchAgent still fails after Google LLC background activity is on.
 EOF
       exit 0
       ;;
+    *) print -r -- "ERROR: Unknown argument: $arg" >&2; exit 1 ;;
   esac
 done
 
@@ -70,28 +73,6 @@ run_root_script() {
   local rc=$?
   rm -f "$tmp"
   return $rc
-}
-
-run_installer_pkg() {
-  local pkg="$1"
-  osascript -e 'on run argv' \
-    -e 'do shell script "installer -pkg " & quoted form of item 1 of argv & " -target /" with administrator privileges' \
-    -e 'end run' "$pkg"
-}
-
-repair_from_google_installer() {
-  local pkg="/Volumes/Chrome Remote Desktop Host 149.0.7827.18/Chrome Remote Desktop Host.pkg"
-  if [[ ! -f "$pkg" && -f "$HOME/Downloads/chromeremotedesktop.dmg" ]]; then
-    info "Mounting downloaded Chrome Remote Desktop DMG"
-    hdiutil attach -nobrowse -readonly "$HOME/Downloads/chromeremotedesktop.dmg" >/dev/null || true
-  fi
-  pkg="/Volumes/Chrome Remote Desktop Host 149.0.7827.18/Chrome Remote Desktop Host.pkg"
-  if [[ -f "$pkg" ]]; then
-    info "Running signed Google installer to restore helper bundle layout"
-    run_installer_pkg "$pkg"
-    return $?
-  fi
-  return 1
 }
 
 native_roundtrip() {
@@ -145,6 +126,15 @@ if [[ ! -d "$HOST_APP" || ! -x "$HOST_SERVICE" || ! -x "$NATIVE_HOST" ]]; then
     warn "Found $HOME/Downloads/chromeremotedesktop.dmg. Open it and run the pkg if needed."
   fi
   exit 2
+fi
+
+info "Checking macOS background activity"
+open 'x-apple.systempreferences:com.apple.LoginItems-Settings.extension' >/dev/null 2>&1 || true
+warn "Google LLC must be ON under General > Login Items & Extensions > App Background Activity."
+warn "This setting can persist across Chrome Remote Desktop uninstall/reinstall."
+if ! ask "Continue after confirming Google LLC background activity is enabled?"; then
+  warn "Stopped before repair. Rerun after enabling Google LLC."
+  exit 0
 fi
 
 info "Repairing helper symlinks and native messaging manifests"
@@ -212,19 +202,12 @@ ROOT
 info "Testing native messaging helper"
 hello="$(native_roundtrip || true)"
 if [[ "$hello" != *'"helloResponse"'* ]]; then
-  warn "Native messaging did not return helloResponse; trying Google installer fallback."
+  warn "The standalone native messaging probe did not return helloResponse."
   sed -n '1,80p' /tmp/crd-native-hello.err >&2
-  if repair_from_google_installer; then
-    hello="$(native_roundtrip || true)"
-  fi
-  if [[ "$hello" != *'"helloResponse"'* ]]; then
-    warn "Native messaging still did not return helloResponse."
-    warn "stderr:"
-    sed -n '1,80p' /tmp/crd-native-hello.err >&2
-    fail "Chrome will not detect the host until native messaging works."
-  fi
+  warn "Continuing because this probe can fail while a working host is running."
+else
+  print -r -- "$hello"
 fi
-print -r -- "$hello"
 
 info "Opening required macOS Privacy panes"
 open 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility' >/dev/null 2>&1 || true
@@ -236,14 +219,16 @@ if ! ask "Continue after confirming those permissions are enabled?"; then
   exit 0
 fi
 
-info "Installing persistent launchd wrapper"
-run_root_script <<ROOT
+if [[ "$WRAPPER_FALLBACK" == "1" ]]; then
+  info "Installing explicit launchd wrapper fallback"
+  run_root_script <<ROOT
 set -eu
-if [ -f "$LAUNCH_AGENT" ] && [ ! -f "$ORIGINAL_PLIST_BACKUP" ]; then
+current_program="\$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$LAUNCH_AGENT" 2>/dev/null || true)"
+if [ "\$current_program" = "$HOST_SERVICE" ]; then
   cp "$LAUNCH_AGENT" "$ORIGINAL_PLIST_BACKUP"
 fi
 
-cat > "$WRAPPER" <<'EOF'
+cat > "$WRAPPER" <<'WRAPPER'
 #!/bin/sh
 LOG=/tmp/org.chromium.chromoting.wrapper.log
 while true; do
@@ -252,7 +237,7 @@ while true; do
   echo "[\$(date -u +%Y-%m-%dT%H:%M:%SZ)] remoting_me2me_host_service exited with code \$code; restarting in 3s" >> "\$LOG"
   sleep 3
 done
-EOF
+WRAPPER
 chown root:wheel "$WRAPPER"
 chmod 755 "$WRAPPER"
 
@@ -286,24 +271,50 @@ EOF
 chown root:wheel "$LAUNCH_AGENT"
 chmod 644 "$LAUNCH_AGENT"
 ROOT
+else
+  info "Restoring Google's official LaunchAgent"
+  run_root_script <<ROOT
+set -eu
+backup_program="\$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$ORIGINAL_PLIST_BACKUP" 2>/dev/null || true)"
+if [ "\$backup_program" = "$HOST_SERVICE" ]; then
+  cp "$ORIGINAL_PLIST_BACKUP" "$LAUNCH_AGENT"
+else
+  current_program="\$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$LAUNCH_AGENT" 2>/dev/null || true)"
+  if [ "\$current_program" = "$HOST_SERVICE" ]; then
+    cp "$LAUNCH_AGENT" "$ORIGINAL_PLIST_BACKUP"
+  fi
+
+  cat > "$LAUNCH_AGENT" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Disabled</key>
+  <false/>
+  <key>Label</key>
+  <string>org.chromium.chromoting</string>
+  <key>LimitLoadToSessionType</key>
+  <array>
+    <string>Aqua</string>
+    <string>LoginWindow</string>
+  </array>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$HOST_SERVICE</string>
+    <string>--run-from-launchd</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+EOF
+fi
+chown root:wheel "$LAUNCH_AGENT"
+chmod 644 "$LAUNCH_AGENT"
+ROOT
+fi
 
 info "Starting broker and host launch agents"
-run_root_script <<ROOT
-set -eu
-rm -f /tmp/org.chromium.chromoting.wrapper.log \
-      /tmp/org.chromium.chromoting.launchd.out.log \
-      /tmp/org.chromium.chromoting.launchd.err.log
-touch /tmp/org.chromium.chromoting.wrapper.log \
-      /tmp/org.chromium.chromoting.launchd.out.log \
-      /tmp/org.chromium.chromoting.launchd.err.log
-chown "$(id -un)":"$(id -gn)" /tmp/org.chromium.chromoting.wrapper.log \
-      /tmp/org.chromium.chromoting.launchd.out.log \
-      /tmp/org.chromium.chromoting.launchd.err.log
-chmod 666 /tmp/org.chromium.chromoting.wrapper.log \
-      /tmp/org.chromium.chromoting.launchd.out.log \
-      /tmp/org.chromium.chromoting.launchd.err.log
-ROOT
-
 launchctl enable system/org.chromium.chromoting.broker >/dev/null 2>&1 || true
 launchctl bootstrap system "$BROKER_DAEMON" >/dev/null 2>&1 || true
 launchctl bootout "gui/$(id -u)" "$LAUNCH_AGENT" >/dev/null 2>&1 || true
@@ -311,17 +322,31 @@ launchctl bootstrap "gui/$(id -u)" "$LAUNCH_AGENT" >/dev/null 2>&1 || true
 launchctl kickstart -kp "gui/$(id -u)/org.chromium.chromoting" >/dev/null 2>&1 || true
 
 info "Waiting for host to start"
-sleep 8
+sleep 5
+job="$(launchctl print "gui/$(id -u)/org.chromium.chromoting" 2>&1 || true)"
+if [[ "$job" != *'state = running'* ]]; then
+  if [[ "$WRAPPER_FALLBACK" == "0" && "$job" == *'Could not find service'* ]]; then
+    warn "macOS removed Google's LaunchAgent immediately after launchctl accepted it."
+    warn "Enable Google LLC under General > Login Items & Extensions > App Background Activity."
+    open 'x-apple.systempreferences:com.apple.LoginItems-Settings.extension' >/dev/null 2>&1 || true
+    fail "Google LLC background activity is disabled or still awaiting approval."
+  fi
+  print -r -- "$job" >&2
+  fail "Chrome Remote Desktop LaunchAgent is not running."
+fi
+
 state="$(daemon_state || true)"
 print -r -- "Daemon state: ${state:-UNKNOWN}"
-tail -40 "$LOG" 2>/dev/null || true
+if [[ "$WRAPPER_FALLBACK" == "1" ]]; then
+  tail -40 "$LOG" 2>/dev/null || true
+fi
 
 if [[ "$state" == "STARTED" ]]; then
-  info "Chrome Remote Desktop host is STARTED. Refresh https://remotedesktop.google.com/access."
+  info "Chrome Remote Desktop host is STARTED."
   exit 0
 fi
 
-warn "Host is not STARTED yet."
-warn "If this is a fresh install, finish the Turn on/PIN setup in Chrome, then rerun this script."
-warn "If it is already configured, inspect $LOG and rerun."
-exit 3
+warn "The LaunchAgent is running, but the standalone native helper did not confirm STARTED."
+warn "Check https://remotedesktop.google.com/access without repeatedly re-running setup."
+warn "Repeated registration can delete the previous host and disable it locally."
+exit 0
