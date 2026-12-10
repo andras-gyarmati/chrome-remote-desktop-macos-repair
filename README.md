@@ -1,3 +1,5 @@
+> **Archived 2026-12-10.** Not in active use; archived in the project triage. Kept for history and search.
+
 # Chrome Remote Desktop macOS Repair
 
 Repair helper for Chrome Remote Desktop Host on macOS when setup gets stuck at
